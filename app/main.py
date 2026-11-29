@@ -150,6 +150,35 @@ class TransferReturnsIn(ActorModel):
     note: str | None = Field(default=None, max_length=1000)
 
 
+# ------------------------------------------------------- store sale & refund
+
+
+class SaleItemIn(ApiModel):
+    delivery_id: str = Field(min_length=1)
+    serial_start: Annotated[int, Field(ge=0)]
+    serial_end: Annotated[int, Field(ge=0)]
+    unit_price_cents: Annotated[int, Field(gt=0)]
+
+
+class SaleIn(ActorModel):
+    sale_no: str = Field(min_length=1, max_length=120)
+    location_id: str = Field(min_length=1)
+    items: list[SaleItemIn] = Field(min_length=1)
+    actual_amount_cents: Annotated[int, Field(ge=0)]
+
+
+class RefundItemIn(ApiModel):
+    delivery_id: str = Field(min_length=1)
+    serial_start: Annotated[int, Field(ge=0)]
+    serial_end: Annotated[int, Field(ge=0)]
+
+
+class RefundIn(ActorModel):
+    refund_no: str = Field(min_length=1, max_length=120)
+    location_id: str = Field(min_length=1)
+    items: list[RefundItemIn] = Field(min_length=1)
+
+
 # ------------------------------------------------------------- shift scheduling
 
 
@@ -634,6 +663,42 @@ def create_app(database_path: str | None = None) -> FastAPI:
             delivery_id=delivery_id,
             location_id=location_id,
         )
+
+    # ------------------------------------------------- store sale & refund
+
+    @app.post("/sales", status_code=201)
+    def register_sale(body: SaleIn, svc: Svc) -> Any:
+        view, created = svc.sales.register_sale(
+            sale_no=body.sale_no,
+            location_id=body.location_id,
+            items=[item.model_dump() for item in body.items],
+            actual_amount_cents=body.actual_amount_cents,
+            actor=body.actor,
+        )
+        return JSONResponse(status_code=201 if created else 200, content=view)
+
+    @app.get("/sales")
+    def list_sales(svc: Svc) -> list[dict]:
+        return svc.sales.list_sales()
+
+    @app.get("/sales/{sale_no}")
+    def get_sale(sale_no: str, svc: Svc) -> dict:
+        return svc.sales.get_sale(sale_no)
+
+    @app.post("/sales/{sale_no}/refunds", status_code=201)
+    def refund_sale(sale_no: str, body: RefundIn, svc: Svc) -> Any:
+        view, created = svc.sales.refund_sale(
+            sale_no=sale_no,
+            refund_no=body.refund_no,
+            location_id=body.location_id,
+            items=[item.model_dump() for item in body.items],
+            actor=body.actor,
+        )
+        return JSONResponse(status_code=201 if created else 200, content=view)
+
+    @app.get("/sales/{sale_no}/refunds/{refund_no}")
+    def get_refund(sale_no: str, refund_no: str, svc: Svc) -> dict:
+        return svc.sales.get_refund(sale_no, refund_no)
 
     # ------------------------------------------------- shift scheduling (trial)
 

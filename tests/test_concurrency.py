@@ -367,3 +367,117 @@ def test_concurrent_dispatch_and_quarantine_never_dispatch_quarantined(tmp_path)
     with svc.db.read() as conn:
         notices = conn.execute("SELECT COUNT(*) AS n FROM quarantine_notices").fetchone()["n"]
     assert notices == 1
+
+
+# ---------------------------------------------------------------------------
+# Store sales and refund concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_concurrent_sales_never_double_sell_bottles(tmp_path):
+    svc, delivery, shop, _ = _custody_setup(tmp_path)
+    warehouse = svc.custody.create_location(name="line", actor="clerk")
+    other = svc.custody.create_location(name="other", actor="clerk")
+
+    def sell(index):
+        return svc.sales.register_sale(
+            sale_no=f"sale-{index}",
+            location_id=shop["id"],
+            items=[
+                {
+                    "delivery_id": delivery["id"],
+                    "serial_start": 1,
+                    "serial_end": 2,
+                    "unit_price_cents": 100,
+                }
+            ],
+            actual_amount_cents=200,
+            actor="clerk",
+        )
+
+    results = run_concurrently(sell, 8)
+    successes = [r for r in results if r[0] == "ok"]
+    conflicts = [r for r in results if r[0] == "error" and isinstance(r[1], Conflict)]
+    assert len(successes) == 1
+    assert len(conflicts) == 7
+    with svc.db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM sales").fetchone()["n"] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) AS n FROM bottle_holdings"
+        ).fetchone()["n"] == 0
+
+
+def test_concurrent_same_sale_number_retries_return_one_credential(tmp_path):
+    svc, delivery, shop, _ = _custody_setup(tmp_path)
+
+    def sell():
+        return svc.sales.register_sale(
+            sale_no="same-sale",
+            location_id=shop["id"],
+            items=[
+                {
+                    "delivery_id": delivery["id"],
+                    "serial_start": 1,
+                    "serial_end": 1,
+                    "unit_price_cents": 100,
+                }
+            ],
+            actual_amount_cents=100,
+            actor="clerk",
+        )
+
+    results = run_concurrently(lambda index: sell(), 8)
+    assert all(r[0] == "ok" for r in results)
+    assert sum(1 for r in results if r[1][1]) == 1
+    assert len({r[1][0]["sale_no"] for r in results}) == 1
+    with svc.db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM sales").fetchone()["n"] == 1
+
+
+def test_concurrent_refunds_redeem_each_bottle_once(tmp_path):
+    svc, delivery, shop, _ = _custody_setup(tmp_path)
+    svc.sales.register_sale(
+        sale_no="sale-1",
+        location_id=shop["id"],
+        items=[
+            {
+                "delivery_id": delivery["id"],
+                "serial_start": 1,
+                "serial_end": 2,
+                "unit_price_cents": 100,
+            }
+        ],
+        actual_amount_cents=200,
+        actor="clerk",
+    )
+    with svc.db.read() as conn:
+        record_id = conn.execute(
+            "SELECT id FROM temperature_records WHERE observed_at = ?",
+            (at(6).isoformat(timespec="microseconds"),),
+        ).fetchone()["id"]
+    svc.correct_temperature(record_id=record_id, celsius=80, reason="recall", actor="qa")
+    returns = svc.custody.create_location(name="returns", actor="clerk")
+
+    def refund(index):
+        return svc.sales.refund_sale(
+            sale_no="sale-1",
+            refund_no=f"refund-{index}",
+            location_id=returns["id"],
+            items=[
+                {
+                    "delivery_id": delivery["id"],
+                    "serial_start": 1,
+                    "serial_end": 2,
+                }
+            ],
+            actor="clerk",
+        )
+
+    results = run_concurrently(refund, 8)
+    successes = [r for r in results if r[0] == "ok"]
+    conflicts = [r for r in results if r[0] == "error" and isinstance(r[1], Conflict)]
+    assert len(successes) == 1
+    assert len(conflicts) == 7
+    assert svc.sales.get_sale("sale-1")["total_refunded_cents"] == 200
+    inventory = svc.custody.location_inventory(returns["id"])
+    assert inventory["totals"]["quarantined"] == 2

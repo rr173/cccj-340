@@ -264,6 +264,93 @@ CREATE INDEX IF NOT EXISTS idx_handoffs_delivery
 CREATE INDEX IF NOT EXISTS idx_handoffs_location
     ON transfer_handoffs(location_id, created_at);
 
+-- ---------------------------------------------------------------------------
+-- Store sales and recall refund redemption
+-- ---------------------------------------------------------------------------
+
+-- A sale is identified by the retailer's sale number; the number is the
+-- credential id and the idempotency key for the registration itself.  The
+-- request fingerprint is derived from the canonical (merged, sorted) price
+-- segments, so reordering or equivalently splitting a segment is the same
+-- business request.
+CREATE TABLE IF NOT EXISTS sales (
+    id TEXT PRIMARY KEY,
+    sale_no TEXT NOT NULL UNIQUE,
+    location_id TEXT NOT NULL REFERENCES locations(id),
+    actual_amount_cents INTEGER NOT NULL CHECK (actual_amount_cents >= 0),
+    list_total_cents INTEGER NOT NULL CHECK (list_total_cents > 0),
+    actor TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    response_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sales_location ON sales(location_id, created_at);
+
+-- Canonical price segments.  Adjacent segments with the same unit price are
+-- merged, so the row count tracks the number of distinct price tiers rather
+-- than the number of bottles.  unit_price_cents is the per-bottle list price.
+CREATE TABLE IF NOT EXISTS sale_items (
+    id TEXT PRIMARY KEY,
+    sale_id TEXT NOT NULL REFERENCES sales(id),
+    delivery_id TEXT NOT NULL REFERENCES deliveries(id),
+    serial_start INTEGER NOT NULL CHECK (serial_start >= 0),
+    serial_end INTEGER NOT NULL CHECK (serial_end >= serial_start),
+    unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents > 0),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sale_items_sale
+    ON sale_items(sale_id, delivery_id, serial_start);
+CREATE INDEX IF NOT EXISTS idx_sale_items_delivery
+    ON sale_items(delivery_id, serial_start);
+
+-- Per-bottle allocation of the actual amount, stored as ranges.  Every row
+-- carries one per-bottle amount, so a continuous range with a uniform price
+-- is one (or two) rows no matter how many bottles it covers.
+CREATE TABLE IF NOT EXISTS sale_allocations (
+    id TEXT PRIMARY KEY,
+    sale_id TEXT NOT NULL REFERENCES sales(id),
+    delivery_id TEXT NOT NULL REFERENCES deliveries(id),
+    serial_start INTEGER NOT NULL CHECK (serial_start >= 0),
+    serial_end INTEGER NOT NULL CHECK (serial_end >= serial_start),
+    per_bottle_cents INTEGER NOT NULL CHECK (per_bottle_cents >= 0),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sale_allocations_sale
+    ON sale_allocations(sale_id, delivery_id, serial_start);
+
+-- A refund credential is identified by the retailer's refund request number.
+-- The amount is derived from the sale allocation; the response snapshot is
+-- kept so an identical retry returns exactly the credential first issued.
+CREATE TABLE IF NOT EXISTS sale_refunds (
+    id TEXT PRIMARY KEY,
+    refund_no TEXT NOT NULL UNIQUE,
+    sale_id TEXT NOT NULL REFERENCES sales(id),
+    location_id TEXT NOT NULL REFERENCES locations(id),
+    amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+    actor TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    response_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sale_refunds_sale
+    ON sale_refunds(sale_id, created_at);
+
+-- Redeemed bottle ranges, one row per returned segment.  Together they form
+-- the write-off ledger: a serial range may be redeemed at most once.
+CREATE TABLE IF NOT EXISTS sale_refund_items (
+    id TEXT PRIMARY KEY,
+    refund_id TEXT NOT NULL REFERENCES sale_refunds(id),
+    delivery_id TEXT NOT NULL REFERENCES deliveries(id),
+    serial_start INTEGER NOT NULL CHECK (serial_start >= 0),
+    serial_end INTEGER NOT NULL CHECK (serial_end >= serial_start),
+    amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sale_refund_items_refund
+    ON sale_refund_items(refund_id, delivery_id, serial_start);
+CREATE INDEX IF NOT EXISTS idx_sale_refund_items_delivery
+    ON sale_refund_items(delivery_id, serial_start);
+
 -- Idempotency ledger: one successful request per key, with a canonical
 -- fingerprint so that reusing a key for different content is a conflict.
 CREATE TABLE IF NOT EXISTS transfer_operations (

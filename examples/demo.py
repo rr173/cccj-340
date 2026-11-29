@@ -211,6 +211,156 @@ def main() -> None:
           == sorted({cold["id"], line["id"]}))
     print("database:", os.path.join(workdir, "demo.db"))
 
+    # ------------------------------------------------------ store sale + refund
+    # The shop sells four bottles of a second delivery; 1200 cents is collected
+    # against a 2000-cent list total, allocated 300 cents per bottle.
+    shop_delivery = make_second_delivery(client, cold["id"])
+    sale = client.post(
+        "/sales",
+        json={
+            "sale_no": "SALE-2026-0001",
+            "location_id": cold["id"],
+            "actual_amount_cents": 1200,
+            "actor": "clerk",
+            "items": [
+                {
+                    "delivery_id": shop_delivery["id"],
+                    "serial_start": 1,
+                    "serial_end": 2,
+                    "unit_price_cents": 500,
+                },
+                {
+                    "delivery_id": shop_delivery["id"],
+                    "serial_start": 3,
+                    "serial_end": 4,
+                    "unit_price_cents": 500,
+                },
+            ],
+        },
+    )
+    print("sale:", sale.status_code, sale.json()["allocations"][0]["per_bottle_cents"],
+          "cents/bottle")
+    replay = client.post(
+        "/sales",
+        json={
+            "sale_no": "SALE-2026-0001",
+            "location_id": cold["id"],
+            "actual_amount_cents": 1200,
+            "actor": "clerk",
+            "items": [
+                {
+                    "delivery_id": shop_delivery["id"],
+                    "serial_start": 1,
+                    "serial_end": 4,
+                    "unit_price_cents": 500,
+                }
+            ],
+        },
+    )
+    print("equivalent sale replay is one credential:", replay.status_code == 200)
+
+    # After the recall, the customer brings back two of the four bottles to a
+    # different registered store.
+    with client.app.state.db.read() as conn:
+        record_id = conn.execute(
+            "SELECT r.id FROM temperature_records r "
+            "JOIN tank_runs t ON t.temperature_device_id = r.device_id "
+            "JOIN segments s ON s.tank_run_id = t.id "
+            "JOIN deliveries d ON d.segment_id = s.id WHERE d.id = ? "
+            "ORDER BY r.observed_at LIMIT 1 OFFSET 6",
+            (shop_delivery["id"],),
+        ).fetchone()["id"]
+    client.post(
+        f"/temperature-records/{record_id}/corrections",
+        json={"celsius": 70, "reason": "recall", "actor": "qa"},
+    )
+    refund = client.post(
+        "/sales/SALE-2026-0001/refunds",
+        json={
+            "refund_no": "REF-2026-0001",
+            "location_id": line["id"],
+            "actor": "clerk",
+            "items": [
+                {
+                    "delivery_id": shop_delivery["id"],
+                    "serial_start": 1,
+                    "serial_end": 2,
+                }
+            ],
+        },
+    )
+    print("refund:", refund.status_code, refund.json()["amount_cents"], "cents at",
+          "the receiving store")
+    reconciled = client.get("/sales/SALE-2026-0001").json()
+    print("sale view: refunded",
+          [(i["serial_start"], i["serial_end"]) for i in reconciled["refunded_items"]],
+          "total", reconciled["total_refunded_cents"],
+          "quarantined at return store",
+          client.get(f"/locations/{line['id']}/inventory").json()["totals"]["quarantined"])
+
+
+def make_second_delivery(client, location_id):
+    """A second qualified delivery, intaken at ``location_id`` for the sale."""
+
+    profile = client.post(
+        "/qc-profiles",
+        json={
+            "name": "Line B hot hold",
+            "temperature_threshold_c": 85,
+            "required_duration_seconds": 600,
+            "max_sample_gap_seconds": 60,
+            "actor": "qa",
+        },
+    ).json()
+    device = client.post("/devices", json={"name": "probe-9", "actor": "qa"}).json()
+    run = client.post(
+        "/tank-runs",
+        json={
+            "material_lot": "LOT-2026-0302-B",
+            "temperature_device_id": device["id"],
+            "qc_profile_id": profile["id"],
+            "actor": "qa",
+        },
+    ).json()
+    client.post(
+        f"/tank-runs/{run['id']}/events",
+        json={"event_type": "open", "occurred_at": at(0), "actor": "operator"},
+    )
+    for minute in range(0, 16):
+        client.post(
+            "/temperature-records",
+            json={
+                "device_id": device["id"],
+                "observed_at": at(minute),
+                "celsius": 87.0,
+                "actor": "probe-9",
+            },
+        )
+    segment = client.post(
+        f"/tank-runs/{run['id']}/segments",
+        json={
+            "started_at": at(12),
+            "ended_at": at(13),
+            "bottle_prefix": "B-",
+            "bottle_start": 1,
+            "bottle_end": 4,
+            "bottle_pad_width": 5,
+            "actor": "operator",
+        },
+    ).json()
+    client.post(f"/segments/{segment['id']}/certificates", json={"issued_by": "shift-lead"})
+    delivery = client.post(
+        f"/segments/{segment['id']}/claims",
+        json={"claimed_by": "dispatch-4"},
+        headers={"Idempotency-Key": "claim-B-1"},
+    ).json()
+    client.post(
+        f"/deliveries/{delivery['id']}/intake",
+        json={"location_id": location_id, "actor": "clerk"},
+        headers={"Idempotency-Key": "intake-B-1"},
+    )
+    return delivery
+
 
 if __name__ == "__main__":
     main()

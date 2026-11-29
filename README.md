@@ -13,7 +13,7 @@ BEVERAGE_DB=./data/beverage.db python3 -m uvicorn app.main:app --port 8000
 
 - 交互式 API 文档：`http://127.0.0.1:8000/docs`
 - 演示脚本：`python3 examples/demo.py`
-- 测试：`python3 -m pytest tests -q`（129 项，含并发用例）
+- 测试：`python3 -m pytest tests -q`（155 项，含并发与销售/退款用例）
 
 数据库文件路径由 `BEVERAGE_DB` 指定，缺省为 `./data/beverage.db`。
 
@@ -111,12 +111,95 @@ BEVERAGE_DB=./data/beverage.db python3 -m uvicorn app.main:app --port 8000
 | POST | `/transfers/{id}/receipts` | 签收 / 拒收（可多次分段） |
 | POST | `/transfers/{id}/returns` | 原发出库确认退回 |
 | GET | `/handoffs` | 交接记录（按调拨单 / 交付 / 操作库位过滤） |
+| POST/GET | `/sales`, `/sales/{sale_no}` | 门店销售登记 / 按单核对分摊、已核销瓶段与退款凭据 |
+| POST | `/sales/{sale_no}/refunds` | 召回退款兑付（幂等，退回瓶进入收瓶库位隔离库存） |
+| GET | `/sales/{sale_no}/refunds/{refund_no}` | 单张退款凭据 |
 
 库位库存的桶互不重叠：隔离的瓶只计入 `quarantined`（并保留其状态），`available` 一律表示可立即调拨。
 
 ### 幂等与并发
 
 一切调拨写操作都必须带 `Idempotency-Key`。成功请求的响应存于 `transfer_operations`；同键重试返回该次结果且不重复入账，同键不同内容返回 409 `idempotency_conflict`。所有写操作仍在同一个 `BEGIN IMMEDIATE` 事务内完成，并发开单不会重复占用同一瓶，交接不会出现部分成功，隔离不会让过期清单发出。
+
+## 门店销售与召回退款兑付
+
+顾客已经买走的瓶子不在任何库位库存里；召回发生后，门店按销售单登记和兑付退款。金额一律用整数分。服务只在本库记账，不接支付平台。
+
+### 销售登记
+
+`POST /sales`：给出销售单号 `sale_no`、销售库位 `location_id`、各交付的瓶号闭区间与每瓶标价 `unit_price_cents`、整单实收 `actual_amount_cents`。
+
+- 只有该库位**可用且未隔离**的瓶才能售出；一笔销售可含多个交付。区间越界、重叠/重复、或在当前库位不可售（隔离、预留、在途、已售、别处保管）都整笔拒绝，库存不变。
+- 每瓶标价必须为正整数分。实收可为零，但不能超过按标价计算的合计。
+- 成功后这些瓶从**所有库位库存**中扣除（瓶子随顾客离店），销售凭据保留原始标价段、整单标价合计与实际分摊，供核对。
+- **分摊**：按每瓶标价占整单标价合计的比例分摊实收，先取整数分（向下取整）；剩余的分按小数余量从大到小逐一分给瓶，余量相同按交付标识、再按瓶流水号升序。分摊以「交付 + 连续瓶段 + 每瓶金额」保存，因此 `GET /sales/{sale_no}` 可直接核对。
+- 标价段的切分与传入顺序不影响结果：相同标价的相邻段会被合并成规范形式后再分摊。零实收时每瓶分得 0，仍完整记录。
+
+### 召回退款兑付
+
+`POST /sales/{sale_no}/refunds`：店员给出退款请求号 `refund_no`、实际收瓶库位 `location_id`、退回瓶段 `items`。
+
+- 只有**原交付已有隔离通知**、**属于原销售**且**尚未退过**的瓶才能兑付；任一不合格瓶号使整笔失败，库存和账款都不变。
+- 退款金额按这些瓶在原销售上**分得的金额**相加；金额为零也照样登记实收并核销。
+- 退回的瓶写入实际收瓶库位的**隔离库存**（`quarantined`），保留原交付标识与流水号；仍在顾客手中的瓶不计入任何库位库存。
+- 退款凭据列明瓶段（含瓶号起止）、金额与收瓶库位；`GET /sales/{sale_no}` 返回原始分摊、已核销瓶段 `refunded_items`、退款凭据列表与累计退款额，`GET /sales/{sale_no}/refunds/{refund_no}` 取单张凭据。
+
+### 幂等、并发与规模
+
+- 销售单号与退款请求号分别标识两类凭据：重送同一业务请求返回当时开出的凭据（200，内容取自开票时的快照，之后发生的退款不影响重放结果），同号不同内容返回 409 `idempotency_conflict`。瓶段重排或等价拆合、相同单价相邻段合并都算同一业务请求。
+- 同一销售或退款请求的规范内容（合并、排序后的瓶段与标价）参与指纹计算，因此表达相同瓶与标价的不同写法共享同一凭据。
+- 销售、退款与调拨、隔离共用同一个 `BEGIN IMMEDIATE` 写事务，以实际提交先后为准；并发销售不会把同一瓶卖两次，并发退款不会重复核销同一瓶。
+- 连续同价瓶段没有额外状态分割时，接口的计算、存储和响应都以**瓶段行**为单位：不分摊到单瓶、不逐瓶建库存行，开销与区间内瓶数无关（测试用 6 万瓶单段验证）。
+
+### 接口示例
+
+```bash
+BASE=http://127.0.0.1:8000
+
+# 1) 登记门店销售：两个交付、标价 500/300 分，实收 1200 分
+curl -s -X POST $BASE/sales -H 'Content-Type: application/json' -d '{
+  "sale_no": "SALE-2026-0007",
+  "location_id": "<shop-location-id>",
+  "actual_amount_cents": 1200,
+  "actor": "clerk-1",
+  "items": [
+    {"delivery_id": "<delivery-a>", "serial_start": 1, "serial_end": 4,
+     "unit_price_cents": 500},
+    {"delivery_id": "<delivery-b>", "serial_start": 1, "serial_end": 2,
+     "unit_price_cents": 300}
+  ]
+}'
+
+# 2) 召回后，顾客带回 SALE-2026-0007 的部分瓶，在任一已登记库位收瓶
+curl -s -X POST $BASE/sales/SALE-2026-0007/refunds \
+  -H 'Content-Type: application/json' -d '{
+  "refund_no": "REF-2026-0011",
+  "location_id": "<return-location-id>",
+  "actor": "clerk-2",
+  "items": [
+    {"delivery_id": "<delivery-a>", "serial_start": 1, "serial_end": 2}
+  ]
+}'
+
+# 3) 按销售单核对原始分摊、已核销瓶段与退款凭据
+curl -s $BASE/sales/SALE-2026-0007
+curl -s $BASE/sales/SALE-2026-0007/refunds/REF-2026-0011
+```
+
+响应中的 `allocations` 形如 `{"serial_start": 1, "serial_end": 4, "per_bottle_cents": 400, "amount_cents": 1600}`；退款凭据形如：
+
+```json
+{
+  "refund_no": "REF-2026-0011",
+  "sale_no": "SALE-2026-0007",
+  "location_id": "<return-location-id>",
+  "amount_cents": 800,
+  "items": [
+    {"serial_start": 1, "serial_end": 2, "bottle_start": "A-0001",
+     "bottle_end": "A-0002", "bottle_count": 2, "amount_cents": 800}
+  ]
+}
+```
 
 ## 班次排期（临时试制单）
 
@@ -189,7 +272,8 @@ BEVERAGE_DB=./data/beverage.db python3 -m uvicorn app.main:app --port 8000
 - 所有写操作在一个 `BEGIN IMMEDIATE` 事务内完成（`app/db.py`），读-判-写序列不会与另一个写者交错。
 - 领出、签发、更正都在同一事务里重新判定，且用数据库唯一约束兜底（每段一张有效凭证、每段一条交付、隔离通知唯一）。
 - 调拨的预留、发出、签收、退回与隔离都在同一事务内逐瓶校验；瓶段行始终无重叠地覆盖每瓶，`transfer_operations` 唯一约束兜底幂等。
-- 并发测试覆盖：8 路同时领出仅 1 成功；同键重试全部返回同一交付；6 路并发签发仅 1 成功；更正与领出竞争时不会出现"已领出但凭证未被隔离/撤销"的状态；8 路并发开单仅 1 单成功且无重复占用；同键并发开单只产生一单；并发签收无重复入账；隔离与发出发竞争时被隔离瓶不会被发出且仍带隔离标记。
+- 销售与退款同样在 `BEGIN IMMEDIATE` 事务内校验全部瓶段后一次入账，销售单号/退款请求号唯一约束兜底幂等；分摊与金额核对只按瓶段行计算，不逐瓶展开。
+- 并发测试覆盖：8 路同时领出仅 1 成功；同键重试全部返回同一交付；6 路并发签发仅 1 成功；更正与领出竞争时不会出现"已领出但凭证未被隔离/撤销"的状态；8 路并发开单仅 1 单成功且无重复占用；同键并发开单只产生一单；并发签收无重复入账；隔离与发出竞争时被隔离瓶不会被发出且仍带隔离标记；8 路并发销售仅 1 单成功且瓶只出库一次；同销售单号并发重试只开一张凭据；8 路并发退款同一瓶段仅 1 次核销。
 
 ## 目录
 
@@ -202,7 +286,8 @@ app/scheduling.py    班次排期纯求解器（保留优先 + 字典序决胜�
 app/schedule_service.py 班次、试制单、检修、档期标识与开罐
 app/service.py   凭证、领出、更正重算；隔离联动保管状态
 app/custody.py   跨库位入库、调拨、交接、库存与隔离联动
+app/sales.py     门店销售、金额分摊与召回退款兑付
 app/main.py      FastAPI 路由与请求校验
-tests/           判定规则、生命周期、调拨交接、排期、并发测试
+tests/           判定规则、生命周期、调拨交接、销售退款、排期、并发测试
 examples/demo.py 端到端演示
 ```

@@ -17,6 +17,7 @@ from .errors import (
     ServiceError,
     Unprocessable,
 )
+from .sales import SalesService
 from .schedule_service import ScheduleService
 from .timeutil import format_dt, format_us, parse_us, to_us, utc_now
 
@@ -43,6 +44,8 @@ class Service:
         self.custody = CustodyService(db)
         # Shift scheduling for ad-hoc trial orders and planned maintenance.
         self.schedule = ScheduleService(db)
+        # Store sales and recall refund redemption on top of custody.
+        self.sales = SalesService(db)
 
     # ------------------------------------------------------------------ setup
 

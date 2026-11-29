@@ -277,6 +277,116 @@ CREATE TABLE IF NOT EXISTS transfer_operations (
 );
 CREATE INDEX IF NOT EXISTS idx_transfer_operations_transfer
     ON transfer_operations(transfer_id, created_at);
+
+-- ---------------------------------------------------------------------------
+-- Shift scheduling for ad-hoc trial orders and planned maintenance
+-- ---------------------------------------------------------------------------
+
+-- A tank is permanently bound to one existing temperature device.  The
+-- unique constraint makes the mapping one-to-one: a device cannot back two
+-- different tanks.
+CREATE TABLE IF NOT EXISTS tanks (
+    id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL UNIQUE REFERENCES devices(id),
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL
+);
+
+-- Shifts never overlap.  Duration is at most eight hours and every start,
+-- end and slot boundary lies on a five-minute grid (checked by the service).
+CREATE TABLE IF NOT EXISTS shifts (
+    id TEXT PRIMARY KEY,
+    starts_at TEXT NOT NULL UNIQUE,
+    ends_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    CHECK (starts_at < ends_at)
+);
+
+-- A shift offers at most three tanks.
+CREATE TABLE IF NOT EXISTS shift_tanks (
+    shift_id TEXT NOT NULL REFERENCES shifts(id),
+    tank_id TEXT NOT NULL REFERENCES tanks(id),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (shift_id, tank_id)
+);
+CREATE INDEX IF NOT EXISTS idx_shift_tanks_tank ON shift_tanks(tank_id);
+
+CREATE TABLE IF NOT EXISTS trial_orders (
+    order_no TEXT PRIMARY KEY,
+    material_lot TEXT NOT NULL,
+    qc_profile_id TEXT NOT NULL REFERENCES qc_profiles(id),
+    earliest_start TEXT NOT NULL,
+    latest_finish TEXT NOT NULL,
+    duration_seconds INTEGER NOT NULL CHECK (duration_seconds >= 600),
+    status TEXT NOT NULL CHECK (status IN ('accepted', 'started')),
+    -- Current slot assignment; filled as part of the atomic schedule write.
+    slot_shift_id TEXT REFERENCES shifts(id),
+    slot_tank_id TEXT REFERENCES tanks(id),
+    slot_starts_at TEXT,
+    slot_ends_at TEXT,
+    slot_version INTEGER NOT NULL DEFAULT 0 CHECK (slot_version >= 0),
+    confirmation_token TEXT,
+    -- Set exactly once when the operator starts the order.
+    tank_run_id TEXT,
+    started_at TEXT,
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    -- Service invariant: an 'accepted' row is always inserted and scheduled
+    -- in one transaction, so once committed it carries slot + confirmation.
+    -- The transient pre-solver insert has NULL slot columns, which is why the
+    -- table CHECK only hard-guards the immutable 'started' invariants.
+    CHECK (
+        status = 'accepted'
+        OR (status = 'started' AND slot_shift_id IS NOT NULL
+            AND slot_tank_id IS NOT NULL AND slot_starts_at IS NOT NULL
+            AND slot_ends_at IS NOT NULL AND tank_run_id IS NOT NULL
+            AND started_at IS NOT NULL)
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_trial_orders_slot
+    ON trial_orders(slot_shift_id, slot_starts_at);
+CREATE INDEX IF NOT EXISTS idx_trial_orders_tank
+    ON trial_orders(slot_tank_id, slot_starts_at);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_trial_orders_tank_run
+    ON trial_orders(tank_run_id)
+    WHERE tank_run_id IS NOT NULL;
+
+-- The tanks an order may use.  The scheduled tank must be one of them and
+-- must be available in the shift that holds the slot.
+CREATE TABLE IF NOT EXISTS trial_order_tanks (
+    order_no TEXT NOT NULL REFERENCES trial_orders(order_no),
+    tank_id TEXT NOT NULL REFERENCES tanks(id),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (order_no, tank_id)
+);
+
+-- Planned maintenance occupies a tank inside a shift; it needs no operator.
+CREATE TABLE IF NOT EXISTS tank_maintenance (
+    id TEXT PRIMARY KEY,
+    shift_id TEXT NOT NULL REFERENCES shifts(id),
+    tank_id TEXT NOT NULL REFERENCES tanks(id),
+    starts_at TEXT NOT NULL,
+    ends_at TEXT NOT NULL,
+    note TEXT,
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    CHECK (starts_at < ends_at)
+);
+CREATE INDEX IF NOT EXISTS idx_maintenance_slot
+    ON tank_maintenance(shift_id, tank_id, starts_at);
+
+-- Consumed start confirmations.  A successful start records the token that
+-- authorised it, so retrying the identical request returns the original run
+-- while a stale token can never create a second one.
+CREATE TABLE IF NOT EXISTS start_confirmations (
+    order_no TEXT PRIMARY KEY REFERENCES trial_orders(order_no),
+    confirmation_token TEXT NOT NULL,
+    tank_run_id TEXT NOT NULL UNIQUE REFERENCES tank_runs(id),
+    actor TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -302,6 +412,24 @@ class Database:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
             conn.executescript(SCHEMA)
+            # SQLite cannot add a column with a constraint; link a trial order
+            # to the tank run created when the operator starts it, then enforce
+            # the one-run-per-order relationship with a partial unique index.
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(tank_runs)").fetchall()
+            }
+            if "trial_order_no" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE tank_runs ADD COLUMN trial_order_no TEXT"
+                )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_tank_runs_trial_order
+                    ON tank_runs(trial_order_no)
+                    WHERE trial_order_no IS NOT NULL
+                """
+            )
         finally:
             conn.close()
 

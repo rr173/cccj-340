@@ -13,7 +13,7 @@ BEVERAGE_DB=./data/beverage.db python3 -m uvicorn app.main:app --port 8000
 
 - 交互式 API 文档：`http://127.0.0.1:8000/docs`
 - 演示脚本：`python3 examples/demo.py`
-- 测试：`python3 -m pytest tests -q`（68 项，含并发用例）
+- 测试：`python3 -m pytest tests -q`（129 项，含并发用例）
 
 数据库文件路径由 `BEVERAGE_DB` 指定，缺省为 `./data/beverage.db`。
 
@@ -118,6 +118,41 @@ BEVERAGE_DB=./data/beverage.db python3 -m uvicorn app.main:app --port 8000
 
 一切调拨写操作都必须带 `Idempotency-Key`。成功请求的响应存于 `transfer_operations`；同键重试返回该次结果且不重复入账，同键不同内容返回 409 `idempotency_conflict`。所有写操作仍在同一个 `BEGIN IMMEDIATE` 事务内完成，并发开单不会重复占用同一瓶，交接不会出现部分成功，隔离不会让过期清单发出。
 
+## 班次排期（临时试制单）
+
+主管接到临时试制单时，服务在现有班次内做约束排程，操作员凭当前档期确认标识开罐。排程与原有的罐处理、凭证、调拨流程共用同一个数据库和写锁。
+
+### 资源与约束
+
+- **罐（tank）**：每只罐永久绑定一台现有温度设备（一对一），班次列出的是该班次可用的罐。
+- **班次（shift）**：给出起止时刻，各班次互不重叠；单班最长八小时、最多三只罐、最多八张试制单。
+- **试制单（trial order）**：含单号、料批、质控参数、可用罐、最早开工、最晚完工和占罐时长（≥10 分钟，按 5 分钟刻度取整）。
+- **检修（maintenance）**：登记在班次内某只罐上的计划占用，同样按 5 分钟刻度、至少 10 分钟。
+- 试制和检修都落在班次内；同一罐的占用互不重叠，结束紧接开始允许（半开区间）。
+- 全班只有一名操作员：每张单占罐的**最初和最后各 5 分钟**他都必须在场，这些在场窗口在同一班次内不能互相重叠。检修不需要操作员。
+- 已开工的单和已登记的检修是**固定锚点**，只有未开工的已接单可以重排。
+
+### 接单、重排与冲突
+
+主管 `POST /trial-orders` 提交新单或 `POST /maintenance` 登记检修时，服务在同一个 `BEGIN IMMEDIATE` 事务内对全部未开工单重新求解：
+
+- 能排进去才提交；排不下返回 `409 conflict` 并**原样保留现有排期**（连新插入的行也随事务回滚）。
+- 优化目标：先尽量多地**保留原档期**——罐和开始时刻都没变才算保留；仍并列时按单号字典序，逐单先比开始时刻、再按字典序比罐标识，取最小排期。
+- 排期变动（罐或开始时刻变化）会轮换该单的档期确认标识并自增 `slot_version`；档期没变的单标识继续有效。
+
+### 档期确认标识与开罐
+
+- 每个未开工单持有一个当前 `confirmation_token`。**改过档的标识立即失效**，即使后来又改回原时段也不能再用；未改档的标识保持有效。
+- 操作员 `POST /trial-orders/{order_no}/start` 必须带该单**当前**标识。成功后在对应罐的温度设备上创建一条罐处理记录，用该单的料批、质控参数和档期起点登记开罐，并可从试制单查到该记录（`tank_run_id`）。
+- 成功开工请求重试（同标识）返回原记录（200），不会重复开罐；错误或过期标识返回 409，不会开出错罐，也不会留下无试制单对应的罐处理记录。
+- 开工把该单钉在原罐、原档期和操作员时间上，成为后续重排的固定锚点。
+- 重排与开工并发时按实际取得写锁的顺序串行生效；数据库唯一约束保证一单至多一条罐处理记录。质控更正不会改动已开工单的排期。
+- 原有的 `/tank-runs` 接口保留，供班次排期以外的工作直接建罐处理（这类记录 `trial_order_no` 为空）。
+
+### 排期查询
+
+`GET /shifts/{id}` 返回该班次的罐、每张单的罐与档期、开工状态（`started`），以及未开工单的当前档期确认标识；已开工单不再返回标识，而返回其罐处理记录 id。
+
 ## API 一览
 
 | 方法 | 路径 | 说明 |
@@ -125,6 +160,11 @@ BEVERAGE_DB=./data/beverage.db python3 -m uvicorn app.main:app --port 8000
 | GET | `/health` | 健康检查 |
 | POST/GET | `/qc-profiles`, `/qc-profiles/{id}` | 质控参数 |
 | POST | `/devices` | 温度设备 |
+| POST/GET | `/tanks`, `/tanks/{id}` | 罐（一对一绑定温度设备） |
+| POST/GET | `/shifts`, `/shifts/{id}` | 班次（不重叠、≤8h、≤3 罐），详情含排期 |
+| POST/GET | `/trial-orders`, `/trial-orders/{no}` | 试制单接单与查询（含档期、标识、开工状态） |
+| POST | `/trial-orders/{no}/start` | 凭当前档期确认标识开罐（重试幂等） |
+| POST/GET | `/maintenance` | 计划检修登记与查询 |
 | POST/GET | `/tank-runs`, `/tank-runs/{id}` | 罐处理（料批、设备、质控参数） |
 | GET | `/tank-runs/{id}/overview` | 事件修订历史 + 各段当前状态与判定 |
 | POST | `/tank-runs/{id}/events` | 开罐 / 重新加料 / 开盖 |
@@ -158,9 +198,11 @@ app/db.py        SQLite 模式与事务
 app/timeutil.py  UTC 微秒时间处理
 app/domain.py    保守温度与连续合格时段判定
 app/errors.py    统一错误类型
+app/scheduling.py    班次排期纯求解器（保留优先 + 字典序决胜）
+app/schedule_service.py 班次、试制单、检修、档期标识与开罐
 app/service.py   凭证、领出、更正重算；隔离联动保管状态
 app/custody.py   跨库位入库、调拨、交接、库存与隔离联动
 app/main.py      FastAPI 路由与请求校验
-tests/           判定规则、生命周期、调拨交接、并发测试
+tests/           判定规则、生命周期、调拨交接、排期、并发测试
 examples/demo.py 端到端演示
 ```

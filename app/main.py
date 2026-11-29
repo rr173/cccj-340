@@ -150,6 +150,46 @@ class TransferReturnsIn(ActorModel):
     note: str | None = Field(default=None, max_length=1000)
 
 
+# ------------------------------------------------------------- shift scheduling
+
+
+class TankIn(ActorModel):
+    id: str | None = Field(default=None, min_length=1, max_length=64)
+    temperature_device_id: str
+    name: str = Field(min_length=1, max_length=200)
+
+
+class ShiftIn(ActorModel):
+    starts_at: datetime
+    ends_at: datetime
+    tank_ids: list[str] = Field(min_length=1)
+    _offset = field_validator("starts_at", "ends_at")(_require_offset)
+
+
+class TrialOrderIn(ActorModel):
+    order_no: str = Field(min_length=1, max_length=80)
+    material_lot: str = Field(min_length=1, max_length=200)
+    qc_profile_id: str
+    allowed_tank_ids: list[str] = Field(min_length=1)
+    earliest_start: datetime
+    latest_finish: datetime
+    duration_seconds: Annotated[int, Field(ge=600)]
+    _offset = field_validator("earliest_start", "latest_finish")(_require_offset)
+
+
+class MaintenanceIn(ActorModel):
+    shift_id: str = Field(min_length=1)
+    tank_id: str = Field(min_length=1)
+    starts_at: datetime
+    ends_at: datetime
+    note: str | None = Field(default=None, max_length=1000)
+    _offset = field_validator("starts_at", "ends_at")(_require_offset)
+
+
+class TrialOrderStartIn(ActorModel):
+    confirmation_token: str = Field(min_length=1, max_length=120)
+
+
 def _fingerprint(path: str, payload: dict) -> str:
     return hashlib.sha256(
         json.dumps(
@@ -594,6 +634,89 @@ def create_app(database_path: str | None = None) -> FastAPI:
             delivery_id=delivery_id,
             location_id=location_id,
         )
+
+    # ------------------------------------------------- shift scheduling (trial)
+
+    @app.post("/tanks", status_code=201)
+    def create_tank(body: TankIn, svc: Svc) -> dict:
+        return svc.schedule.create_tank(
+            tank_id=body.id,
+            device_id=body.temperature_device_id,
+            name=body.name,
+            actor=body.actor,
+        )
+
+    @app.get("/tanks")
+    def list_tanks(svc: Svc) -> list[dict]:
+        return svc.schedule.list_tanks()
+
+    @app.get("/tanks/{tank_id}")
+    def get_tank(tank_id: str, svc: Svc) -> dict:
+        return svc.schedule.get_tank(tank_id)
+
+    @app.post("/shifts", status_code=201)
+    def create_shift(body: ShiftIn, svc: Svc) -> dict:
+        return svc.schedule.create_shift(
+            starts_at=body.starts_at,
+            ends_at=body.ends_at,
+            tank_ids=body.tank_ids,
+            actor=body.actor,
+        )
+
+    @app.get("/shifts")
+    def list_shifts(svc: Svc) -> list[dict]:
+        return svc.schedule.list_shifts()
+
+    @app.get("/shifts/{shift_id}")
+    def get_shift(shift_id: str, svc: Svc) -> dict:
+        return svc.schedule.shift_view(shift_id)
+
+    @app.post("/trial-orders", status_code=201)
+    def create_trial_order(body: TrialOrderIn, svc: Svc) -> dict:
+        return svc.schedule.create_trial_order(
+            order_no=body.order_no,
+            material_lot=body.material_lot,
+            qc_profile_id=body.qc_profile_id,
+            allowed_tank_ids=body.allowed_tank_ids,
+            earliest_start=body.earliest_start,
+            latest_finish=body.latest_finish,
+            duration_seconds=body.duration_seconds,
+            actor=body.actor,
+        )
+
+    @app.get("/trial-orders")
+    def list_trial_orders(svc: Svc) -> list[dict]:
+        return svc.schedule.list_trial_orders()
+
+    @app.get("/trial-orders/{order_no}")
+    def get_trial_order(order_no: str, svc: Svc) -> dict:
+        return svc.schedule.get_trial_order(order_no)
+
+    @app.post("/trial-orders/{order_no}/start", status_code=201)
+    def start_trial_order(order_no: str, body: TrialOrderStartIn, svc: Svc) -> Any:
+        view, created = svc.schedule.start_trial_order(
+            order_no=order_no,
+            confirmation_token=body.confirmation_token,
+            actor=body.actor,
+        )
+        return JSONResponse(status_code=201 if created else 200, content=view)
+
+    @app.post("/maintenance", status_code=201)
+    def register_maintenance(body: MaintenanceIn, svc: Svc) -> dict:
+        return svc.schedule.register_maintenance(
+            shift_id=body.shift_id,
+            tank_id=body.tank_id,
+            starts_at=body.starts_at,
+            ends_at=body.ends_at,
+            note=body.note,
+            actor=body.actor,
+        )
+
+    @app.get("/maintenance")
+    def list_maintenance(
+        svc: Svc, shift_id: Annotated[str | None, Query()] = None
+    ) -> list[dict]:
+        return svc.schedule.list_maintenance(shift_id=shift_id)
 
     return app
 

@@ -8,38 +8,16 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 
+from .custody import CustodyService, apply_delivery_quarantine
 from .domain import Evaluation, QcProfile, EffectiveEvent, Sample, evaluate
+from .errors import (
+    Conflict,
+    IdempotencyConflict,
+    NotFound,
+    ServiceError,
+    Unprocessable,
+)
 from .timeutil import format_dt, format_us, parse_us, to_us, utc_now
-
-
-class ServiceError(Exception):
-    status_code = 400
-    code = "bad_request"
-
-    def __init__(self, message: str, *, detail: dict | None = None) -> None:
-        super().__init__(message)
-        self.message = message
-        self.detail = detail or {}
-
-
-class NotFound(ServiceError):
-    status_code = 404
-    code = "not_found"
-
-
-class Conflict(ServiceError):
-    status_code = 409
-    code = "conflict"
-
-
-class Unprocessable(ServiceError):
-    status_code = 422
-    code = "unprocessable"
-
-
-class IdempotencyConflict(ServiceError):
-    status_code = 409
-    code = "idempotency_conflict"
 
 
 @dataclass(frozen=True)
@@ -60,6 +38,8 @@ class CertificateView:
 class Service:
     def __init__(self, db) -> None:
         self.db = db
+        # Cross-location custody shares the same database and write lock.
+        self.custody = CustodyService(db)
 
     # ------------------------------------------------------------------ setup
 
@@ -1143,6 +1123,11 @@ class Service:
             """,
             (now, trigger, _json(evaluation.to_dict()), now, cert["id"]),
         )
+        # Cross-location custody: every bottle of this delivery stops being
+        # available and transferable at once, wherever it is now.  Reserved
+        # bottles are pulled from their open order; in-transit/pending-return
+        # bottles keep their hand-off state but are flagged quarantined.
+        apply_delivery_quarantine(conn, delivery["id"])
         return conn.execute(
             "SELECT * FROM quarantine_notices WHERE id = ?", (notice_id,)
         ).fetchone()

@@ -98,6 +98,85 @@ def main() -> None:
     ).json()
     print("delivered bottles:", claim["bottles"][0], "..", claim["bottles"][-1])
 
+    # ------------------------------------------------------ cross-location
+    cold = client.post("/locations", json={"name": "cold-room-1", "actor": "clerk"}).json()
+    line = client.post("/locations", json={"name": "line-2", "actor": "clerk"}).json()
+    intake = client.post(
+        f"/deliveries/{claim['id']}/intake",
+        json={"location_id": cold["id"], "actor": "clerk"},
+        headers={"Idempotency-Key": "intake-A-1"},
+    ).json()
+    print("first holding location:", intake["location_id"] == cold["id"],
+          "bottles", intake["bottle_start"], "..", intake["bottle_end"])
+
+    order = client.post(
+        "/transfers",
+        json={
+            "origin_location_id": cold["id"],
+            "destination_location_id": line["id"],
+            "items": [
+                {
+                    "delivery_id": claim["id"],
+                    "serial_start": 1,
+                    "serial_end": 3,
+                }
+            ],
+            "note": "line 2 needs bottles",
+            "actor": "clerk",
+        },
+        headers={"Idempotency-Key": "transfer-A-1"},
+    ).json()
+    print("transfer reserved:", order["status"],
+          [(h["bottle_start"], h["bottle_end"]) for h in order["pending_manifest"]])
+    replayed = client.post(
+        "/transfers",
+        json={
+            "origin_location_id": cold["id"],
+            "destination_location_id": line["id"],
+            "items": [
+                {
+                    "delivery_id": claim["id"],
+                    "serial_start": 1,
+                    "serial_end": 3,
+                }
+            ],
+            "note": "line 2 needs bottles",
+            "actor": "clerk",
+        },
+        headers={"Idempotency-Key": "transfer-A-1"},
+    )
+    print("same key replay is one order:", replayed.json()["id"] == order["id"])
+
+    dispatch = client.post(
+        f"/transfers/{order['id']}/dispatch",
+        json={
+            "manifest": [
+                {"delivery_id": claim["id"], "serial_start": 1, "serial_end": 3}
+            ],
+            "actor": "clerk",
+        },
+        headers={"Idempotency-Key": "dispatch-A-1"},
+    ).json()
+    print("dispatched:", dispatch["transfer"]["status"])
+
+    receipt = client.post(
+        f"/transfers/{order['id']}/receipts",
+        json={
+            "receive": [
+                {"delivery_id": claim["id"], "serial_start": 1, "serial_end": 2}
+            ],
+            "reject": [
+                {"delivery_id": claim["id"], "serial_start": 3, "serial_end": 3}
+            ],
+            "actor": "receiver",
+        },
+        headers={"Idempotency-Key": "receipts-A-1"},
+    ).json()
+    print("hand-off:", [(h["action"], h["bottle_start"], h["bottle_end"])
+                        for h in receipt["handoffs"]])
+    inventory = client.get(f"/locations/{line['id']}/inventory").json()
+    print("line received:", [h["bottle_start"] for h in inventory["buckets"]["available"]])
+
     # Retrying the same request with the same key returns the same delivery.
     retry = client.post(
         f"/segments/{segment['id']}/claims",
@@ -120,6 +199,16 @@ def main() -> None:
           certificate_after["delivery"]["id"] == claim["id"])
     print("quarantine notice covers:", len(notices[0]["bottles"]), "bottles")
     print("segment stage:", client.get(f"/segments/{segment['id']}").json()["stage"])
+
+    # The quarantine follows the bottles across locations: the bottle received
+    # on line 2 is still held there, but is no longer available or transferable.
+    line_inventory = client.get(f"/locations/{line['id']}/inventory").json()
+    print("line after quarantine: available", line_inventory["totals"]["available"],
+          "quarantined", line_inventory["totals"]["quarantined"])
+    print("delivery whereabouts preserved:",
+          sorted({h["location_id"] for h in client.get(
+              f"/deliveries/{claim['id']}/custody").json()["holdings"]})
+          == sorted({cold["id"], line["id"]}))
     print("database:", os.path.join(workdir, "demo.db"))
 
 

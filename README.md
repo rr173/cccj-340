@@ -13,7 +13,7 @@ BEVERAGE_DB=./data/beverage.db python3 -m uvicorn app.main:app --port 8000
 
 - 交互式 API 文档：`http://127.0.0.1:8000/docs`
 - 演示脚本：`python3 examples/demo.py`
-- 测试：`python3 -m pytest tests -q`（39 项，含并发用例）
+- 测试：`python3 -m pytest tests -q`（68 项，含并发用例）
 
 数据库文件路径由 `BEVERAGE_DB` 指定，缺省为 `./data/beverage.db`。
 
@@ -63,6 +63,61 @@ BEVERAGE_DB=./data/beverage.db python3 -m uvicorn app.main:app --port 8000
 
 只要仍有**其他**合格连续区间足以支撑同一段，更正后原凭证继续有效（不会被错误撤销）。
 
+## 跨库位调拨交接
+
+领出后的同一批瓶子可以在多个库位间调拨。瓶子始终以 `(交付记录, 流水号)` 识别，原瓶号（段前缀 + 补零流水号）只显示、不改写；状态落在连续瓶号段上，任何时刻同一瓶只在一个库位、一个状态里。
+
+### 入库
+
+`POST /deliveries/{id}/intake`（必须带 `Idempotency-Key`）：以已有交付记录为依据，登记**首次保管库位**，并整段写入该交付的瓶号。同一交付只能入库一次（换键重复入库 409）；历史交付也能登记；若该交付已收到隔离通知，入库即按隔离登记。
+
+### 调拨单
+
+`POST /transfers`（必须带 `Idempotency-Key`）在同一发出库选取**多个交付**的闭区间瓶段（混装），发往另一库位。开单即预留；以下情况整笔拒绝：
+
+- 区间越界（超出该交付封存瓶号）、起止倒置、同一请求内区间重叠；
+- 瓶已被别的单预留、在途或隔离，或不在该发出库。
+
+`POST /transfers/{id}/cancel` 只释放**尚未发出**的预留（已发出的单不能撤）。
+
+### 发出
+
+`POST /transfers/{id}/dispatch` 带库管确认的清单 `manifest`。服务逐瓶比对确认清单与当前待发清单（重新切分相邻区间等价，但多一瓶、少一瓶、重叠或已被隔离移除的瓶段都会 409 整笔拒绝）。比对通过后预留瓶转为在途，并逐段记录发出交接。隔离把某些瓶移出预留后，同单**其他**瓶仍可确认发出。
+
+### 签收 / 拒收 / 退回
+
+- `POST /transfers/{id}/receipts`：收货库可**多次**对仍待签收的在途瓶分段签收或拒收；`receive` 的瓶进入收货库可用，`reject` 的瓶转为待退回；两条清单重叠、瓶不在当前在途清单、或不属于本单时整笔拒绝。未处理瓶保持原状态。
+- `POST /transfers/{id}/returns`：只有**原发出库**确认实收才把待退回瓶重新入该库、恢复可用。允许部分退回。
+- 签收/退回后符合条件（可用且未隔离）的瓶可再次被新单调拨。所有在途和待退回瓶处理完毕，调拨单自动 `closed`。
+
+每次交接（发出 / 签收 / 拒收 / 退回）都写入 `transfer_handoffs`，记录操作库位、对应瓶段（瓶号起止）、结果与操作者，只追加不删除。
+
+### 隔离
+
+沿用现有隔离通知。某次交付被隔离时，该交付的瓶**无论分到哪里**都立即停止可用和调拨：尚未发出的预留只移除受影响瓶（同单其他瓶不受影响）；在途、待退回的瓶继续如实签收、拒收、确认退回，实收后仍处于隔离状态（`quarantined` 标记保留）；隔离前的交接记录和瓶的当前保管去向都保留。
+
+### 查询
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST/GET | `/locations`, `/locations/{id}` | 库位 |
+| GET | `/locations/{id}/inventory` | 按库位区分可用 / 预留 / 在途 / 待退回 / 隔离，定位交付与瓶号 |
+| POST | `/deliveries/{id}/intake` | 首次入库（幂等） |
+| GET | `/deliveries/{id}/custody` | 该交付全部瓶段的当前库位与状态 |
+| GET | `/holdings` | 按交付 / 库位 / 状态 / 隔离过滤的瓶段 |
+| POST/GET | `/transfers`, `/transfers/{id}` | 开单 / 查单（含待发、在途、待退回清单） |
+| POST | `/transfers/{id}/cancel` | 撤销未发出的预留 |
+| POST | `/transfers/{id}/dispatch` | 核对清单后发出 |
+| POST | `/transfers/{id}/receipts` | 签收 / 拒收（可多次分段） |
+| POST | `/transfers/{id}/returns` | 原发出库确认退回 |
+| GET | `/handoffs` | 交接记录（按调拨单 / 交付 / 操作库位过滤） |
+
+库位库存的桶互不重叠：隔离的瓶只计入 `quarantined`（并保留其状态），`available` 一律表示可立即调拨。
+
+### 幂等与并发
+
+一切调拨写操作都必须带 `Idempotency-Key`。成功请求的响应存于 `transfer_operations`；同键重试返回该次结果且不重复入账，同键不同内容返回 409 `idempotency_conflict`。所有写操作仍在同一个 `BEGIN IMMEDIATE` 事务内完成，并发开单不会重复占用同一瓶，交接不会出现部分成功，隔离不会让过期清单发出。
+
 ## API 一览
 
 | 方法 | 路径 | 说明 |
@@ -85,13 +140,16 @@ BEVERAGE_DB=./data/beverage.db python3 -m uvicorn app.main:app --port 8000
 | GET | `/quarantine-notices`, `/quarantine-notices/{id}` | 隔离通知（具体瓶号） |
 | POST | `/tank-runs/{id}/revalidate` | 显式重算 |
 
+调拨、交接与库存接口见上文「跨库位调拨交接」。
+
 错误统一返回 `{"error": {"code", "message", "detail"}}`。
 
 ## 并发与一致性
 
 - 所有写操作在一个 `BEGIN IMMEDIATE` 事务内完成（`app/db.py`），读-判-写序列不会与另一个写者交错。
 - 领出、签发、更正都在同一事务里重新判定，且用数据库唯一约束兜底（每段一张有效凭证、每段一条交付、隔离通知唯一）。
-- 并发测试覆盖：8 路同时领出仅 1 成功；同键重试全部返回同一交付；6 路并发签发仅 1 成功；更正与领出竞争时不会出现"已领出但凭证未被隔离/撤销"的状态。
+- 调拨的预留、发出、签收、退回与隔离都在同一事务内逐瓶校验；瓶段行始终无重叠地覆盖每瓶，`transfer_operations` 唯一约束兜底幂等。
+- 并发测试覆盖：8 路同时领出仅 1 成功；同键重试全部返回同一交付；6 路并发签发仅 1 成功；更正与领出竞争时不会出现"已领出但凭证未被隔离/撤销"的状态；8 路并发开单仅 1 单成功且无重复占用；同键并发开单只产生一单；并发签收无重复入账；隔离与发出发竞争时被隔离瓶不会被发出且仍带隔离标记。
 
 ## 目录
 
@@ -99,8 +157,10 @@ BEVERAGE_DB=./data/beverage.db python3 -m uvicorn app.main:app --port 8000
 app/db.py        SQLite 模式与事务
 app/timeutil.py  UTC 微秒时间处理
 app/domain.py    保守温度与连续合格时段判定
-app/service.py   凭证、领出、更正重算
+app/errors.py    统一错误类型
+app/service.py   凭证、领出、更正重算；隔离联动保管状态
+app/custody.py   跨库位入库、调拨、交接、库存与隔离联动
 app/main.py      FastAPI 路由与请求校验
-tests/           判定规则、生命周期、并发测试
+tests/           判定规则、生命周期、调拨交接、并发测试
 examples/demo.py 端到端演示
 ```

@@ -141,6 +141,142 @@ CREATE TABLE IF NOT EXISTS certificate_revalidations (
 );
 CREATE INDEX IF NOT EXISTS idx_revalidations_certificate
     ON certificate_revalidations(certificate_id, evaluated_at);
+
+-- ---------------------------------------------------------------------------
+-- Cross-location custody and transfer hand-off
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS locations (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL
+);
+
+-- A delivery is received into its first holding location exactly once.  The
+-- delivery record (not the certificate) is the intake basis; its bottle
+-- serials are the stock-keeping keys.
+CREATE TABLE IF NOT EXISTS delivery_intakes (
+    id TEXT PRIMARY KEY,
+    delivery_id TEXT NOT NULL UNIQUE REFERENCES deliveries(id),
+    location_id TEXT NOT NULL REFERENCES locations(id),
+    quarantined INTEGER NOT NULL CHECK (quarantined IN (0, 1)),
+    actor TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transfer_orders (
+    id TEXT PRIMARY KEY,
+    origin_location_id TEXT NOT NULL REFERENCES locations(id),
+    destination_location_id TEXT NOT NULL REFERENCES locations(id),
+    status TEXT NOT NULL CHECK (
+        status IN ('reserved', 'dispatched', 'closed', 'cancelled')
+    ),
+    note TEXT,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    dispatched_at TEXT,
+    dispatched_by TEXT,
+    closed_at TEXT,
+    cancelled_at TEXT,
+    cancelled_by TEXT,
+    cancel_reason TEXT,
+    CHECK (origin_location_id <> destination_location_id)
+);
+CREATE INDEX IF NOT EXISTS idx_transfer_orders_origin
+    ON transfer_orders(origin_location_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_transfer_orders_destination
+    ON transfer_orders(destination_location_id, created_at);
+
+-- Ranges requested when the order was opened.  They are an audit record of
+-- the reservation; the live pending manifest is derived from
+-- bottle_holdings so that a later quarantine removal is visible.
+CREATE TABLE IF NOT EXISTS transfer_order_items (
+    id TEXT PRIMARY KEY,
+    transfer_id TEXT NOT NULL REFERENCES transfer_orders(id),
+    delivery_id TEXT NOT NULL REFERENCES deliveries(id),
+    serial_start INTEGER NOT NULL CHECK (serial_start >= 0),
+    serial_end INTEGER NOT NULL CHECK (serial_end >= serial_start),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transfer_items_order
+    ON transfer_order_items(transfer_id, delivery_id, serial_start);
+
+-- One row per contiguous bottle serial range of one delivery.  Holdings
+-- always partition a delivery's serial range without overlap; operations
+-- carve sub-ranges out of an existing row (splitting it) and then change the
+-- carved row's state, so every bottle is in exactly one place and state.
+CREATE TABLE IF NOT EXISTS bottle_holdings (
+    id TEXT PRIMARY KEY,
+    delivery_id TEXT NOT NULL REFERENCES deliveries(id),
+    location_id TEXT NOT NULL REFERENCES locations(id),
+    serial_start INTEGER NOT NULL CHECK (serial_start >= 0),
+    serial_end INTEGER NOT NULL CHECK (serial_end >= serial_start),
+    status TEXT NOT NULL CHECK (
+        status IN ('available', 'reserved', 'in_transit', 'pending_return')
+    ),
+    quarantined INTEGER NOT NULL CHECK (quarantined IN (0, 1)),
+    transfer_id TEXT REFERENCES transfer_orders(id),
+    return_to_location_id TEXT REFERENCES locations(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (
+        (transfer_id IS NULL AND status = 'available')
+        OR (transfer_id IS NOT NULL
+            AND status IN ('reserved', 'in_transit', 'pending_return'))
+    ),
+    CHECK (
+        (return_to_location_id IS NULL AND status <> 'pending_return')
+        OR (return_to_location_id IS NOT NULL AND status = 'pending_return')
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_holdings_delivery
+    ON bottle_holdings(delivery_id, serial_start);
+CREATE INDEX IF NOT EXISTS idx_holdings_location
+    ON bottle_holdings(location_id, status, quarantined);
+CREATE INDEX IF NOT EXISTS idx_holdings_transfer
+    ON bottle_holdings(transfer_id, status);
+
+-- Every hand-off step (dispatch, receive, reject, return) on one contiguous
+-- bottle range.  Rows are append-only: the audit trail survives later
+-- quarantine changes.
+CREATE TABLE IF NOT EXISTS transfer_handoffs (
+    id TEXT PRIMARY KEY,
+    transfer_id TEXT NOT NULL REFERENCES transfer_orders(id),
+    delivery_id TEXT NOT NULL REFERENCES deliveries(id),
+    serial_start INTEGER NOT NULL CHECK (serial_start >= 0),
+    serial_end INTEGER NOT NULL CHECK (serial_end >= serial_start),
+    action TEXT NOT NULL CHECK (
+        action IN ('dispatch', 'receive', 'reject', 'return')
+    ),
+    outcome TEXT NOT NULL,
+    from_location_id TEXT NOT NULL REFERENCES locations(id),
+    to_location_id TEXT NOT NULL REFERENCES locations(id),
+    location_id TEXT NOT NULL REFERENCES locations(id),
+    actor TEXT NOT NULL,
+    note TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_handoffs_transfer
+    ON transfer_handoffs(transfer_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_handoffs_delivery
+    ON transfer_handoffs(delivery_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_handoffs_location
+    ON transfer_handoffs(location_id, created_at);
+
+-- Idempotency ledger: one successful request per key, with a canonical
+-- fingerprint so that reusing a key for different content is a conflict.
+CREATE TABLE IF NOT EXISTS transfer_operations (
+    id TEXT PRIMARY KEY,
+    transfer_id TEXT REFERENCES transfer_orders(id),
+    action TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    request_fingerprint TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transfer_operations_transfer
+    ON transfer_operations(transfer_id, created_at);
 """
 
 

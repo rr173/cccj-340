@@ -105,6 +105,73 @@ class ClaimIn(ApiModel):
     observed_certificate_id: str | None = None
 
 
+# ---------------------------------------------------------- custody & transfer
+
+
+class LocationIn(ActorModel):
+    name: str = Field(min_length=1, max_length=200)
+
+
+class IntakeIn(ActorModel):
+    location_id: str = Field(min_length=1)
+
+
+class SerialRangeIn(ApiModel):
+    delivery_id: str = Field(min_length=1)
+    serial_start: Annotated[int, Field(ge=0)]
+    serial_end: Annotated[int, Field(ge=0)]
+
+
+class TransferCreateIn(ActorModel):
+    origin_location_id: str = Field(min_length=1)
+    destination_location_id: str = Field(min_length=1)
+    items: list[SerialRangeIn] = Field(min_length=1)
+    note: str | None = Field(default=None, max_length=1000)
+    actor: str = Field(min_length=1, max_length=120)
+
+
+class TransferCancelIn(ActorModel):
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class TransferDispatchIn(ActorModel):
+    manifest: list[SerialRangeIn] = Field(min_length=1)
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class TransferReceiptsIn(ActorModel):
+    receive: list[SerialRangeIn] = Field(default_factory=list)
+    reject: list[SerialRangeIn] = Field(default_factory=list)
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class TransferReturnsIn(ActorModel):
+    items: list[SerialRangeIn] = Field(min_length=1)
+    note: str | None = Field(default=None, max_length=1000)
+
+
+def _fingerprint(path: str, payload: dict) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            {"path": path, "body": payload},
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode()
+    ).hexdigest()
+
+
+def _ranges(items) -> list[dict]:
+    return [
+        {
+            "delivery_id": item.delivery_id,
+            "serial_start": item.serial_start,
+            "serial_end": item.serial_end,
+        }
+        for item in items
+    ]
+
+
 def get_service(request: Request) -> Service:
     return request.app.state.service
 
@@ -329,6 +396,204 @@ def create_app(database_path: str | None = None) -> FastAPI:
     @app.post("/tank-runs/{run_id}/revalidate")
     def revalidate_run(run_id: str, svc: Svc) -> dict:
         return {"run_id": run_id, "changes": svc.revalidate_run(run_id)}
+
+    # ------------------------------------------------- custody & transfers
+
+    @app.post("/locations", status_code=201)
+    def create_location(body: LocationIn, svc: Svc) -> dict:
+        return svc.custody.create_location(name=body.name, actor=body.actor)
+
+    @app.get("/locations")
+    def list_locations(svc: Svc) -> list[dict]:
+        return svc.custody.list_locations()
+
+    @app.get("/locations/{location_id}")
+    def get_location(location_id: str, svc: Svc) -> dict:
+        return svc.custody.get_location(location_id)
+
+    @app.get("/locations/{location_id}/inventory")
+    def location_inventory(
+        location_id: str,
+        svc: Svc,
+        delivery_id: Annotated[str | None, Query()] = None,
+    ) -> dict:
+        return svc.custody.location_inventory(location_id, delivery_id=delivery_id)
+
+    @app.post("/deliveries/{delivery_id}/intake", status_code=201)
+    def intake_delivery(
+        delivery_id: str,
+        body: IntakeIn,
+        svc: Svc,
+        idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1)],
+    ) -> Any:
+        payload = {"delivery_id": delivery_id, "location_id": body.location_id, "actor": body.actor}
+        view, created = svc.custody.intake_delivery(
+            delivery_id=delivery_id,
+            location_id=body.location_id,
+            actor=body.actor,
+            idempotency_key=idempotency_key,
+            request_fingerprint=_fingerprint(f"/deliveries/{delivery_id}/intake", payload),
+        )
+        return JSONResponse(status_code=201 if created else 200, content=view)
+
+    @app.get("/deliveries/{delivery_id}/custody")
+    def delivery_custody(delivery_id: str, svc: Svc) -> dict:
+        return svc.custody.delivery_custody(delivery_id)
+
+    @app.get("/holdings")
+    def list_holdings(
+        svc: Svc,
+        delivery_id: Annotated[str | None, Query()] = None,
+        location_id: Annotated[str | None, Query()] = None,
+        status: Annotated[str | None, Query()] = None,
+        quarantined: Annotated[bool | None, Query()] = None,
+    ) -> list[dict]:
+        return svc.custody.list_holdings(
+            delivery_id=delivery_id,
+            location_id=location_id,
+            status=status,
+            quarantined=quarantined,
+        )
+
+    @app.post("/transfers", status_code=201)
+    def create_transfer(
+        body: TransferCreateIn,
+        svc: Svc,
+        idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1)],
+    ) -> Any:
+        payload = {
+            "origin_location_id": body.origin_location_id,
+            "destination_location_id": body.destination_location_id,
+            "items": _ranges(body.items),
+            "note": body.note,
+            "actor": body.actor,
+        }
+        view, created = svc.custody.create_transfer(
+            origin_location_id=body.origin_location_id,
+            destination_location_id=body.destination_location_id,
+            items=_ranges(body.items),
+            note=body.note,
+            actor=body.actor,
+            idempotency_key=idempotency_key,
+            request_fingerprint=_fingerprint("/transfers", payload),
+        )
+        return JSONResponse(status_code=201 if created else 200, content=view)
+
+    @app.get("/transfers")
+    def list_transfers(
+        svc: Svc,
+        origin_location_id: Annotated[str | None, Query()] = None,
+        destination_location_id: Annotated[str | None, Query()] = None,
+    ) -> list[dict]:
+        return svc.custody.list_transfers(
+            origin_location_id=origin_location_id,
+            destination_location_id=destination_location_id,
+        )
+
+    @app.get("/transfers/{transfer_id}")
+    def get_transfer(transfer_id: str, svc: Svc) -> dict:
+        return svc.custody.get_transfer(transfer_id)
+
+    @app.post("/transfers/{transfer_id}/cancel")
+    def cancel_transfer(
+        transfer_id: str,
+        body: TransferCancelIn,
+        svc: Svc,
+        idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1)],
+    ) -> Any:
+        payload = {"transfer_id": transfer_id, "actor": body.actor, "reason": body.reason}
+        view, created = svc.custody.cancel_transfer(
+            transfer_id=transfer_id,
+            actor=body.actor,
+            reason=body.reason,
+            idempotency_key=idempotency_key,
+            request_fingerprint=_fingerprint(f"/transfers/{transfer_id}/cancel", payload),
+        )
+        return JSONResponse(status_code=200 if created else 200, content=view)
+
+    @app.post("/transfers/{transfer_id}/dispatch")
+    def dispatch_transfer(
+        transfer_id: str,
+        body: TransferDispatchIn,
+        svc: Svc,
+        idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1)],
+    ) -> Any:
+        payload = {
+            "transfer_id": transfer_id,
+            "manifest": _ranges(body.manifest),
+            "note": body.note,
+            "actor": body.actor,
+        }
+        view, created = svc.custody.dispatch_transfer(
+            transfer_id=transfer_id,
+            manifest=_ranges(body.manifest),
+            actor=body.actor,
+            note=body.note,
+            idempotency_key=idempotency_key,
+            request_fingerprint=_fingerprint(f"/transfers/{transfer_id}/dispatch", payload),
+        )
+        return JSONResponse(status_code=200 if created else 200, content=view)
+
+    @app.post("/transfers/{transfer_id}/receipts")
+    def record_receipts(
+        transfer_id: str,
+        body: TransferReceiptsIn,
+        svc: Svc,
+        idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1)],
+    ) -> Any:
+        payload = {
+            "transfer_id": transfer_id,
+            "receive": _ranges(body.receive),
+            "reject": _ranges(body.reject),
+            "note": body.note,
+            "actor": body.actor,
+        }
+        view, _ = svc.custody.record_receipts(
+            transfer_id=transfer_id,
+            receive=_ranges(body.receive),
+            reject=_ranges(body.reject),
+            actor=body.actor,
+            note=body.note,
+            idempotency_key=idempotency_key,
+            request_fingerprint=_fingerprint(f"/transfers/{transfer_id}/receipts", payload),
+        )
+        return JSONResponse(status_code=200, content=view)
+
+    @app.post("/transfers/{transfer_id}/returns")
+    def record_returns(
+        transfer_id: str,
+        body: TransferReturnsIn,
+        svc: Svc,
+        idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1)],
+    ) -> Any:
+        payload = {
+            "transfer_id": transfer_id,
+            "items": _ranges(body.items),
+            "note": body.note,
+            "actor": body.actor,
+        }
+        view, _ = svc.custody.record_returns(
+            transfer_id=transfer_id,
+            items=_ranges(body.items),
+            actor=body.actor,
+            note=body.note,
+            idempotency_key=idempotency_key,
+            request_fingerprint=_fingerprint(f"/transfers/{transfer_id}/returns", payload),
+        )
+        return JSONResponse(status_code=200, content=view)
+
+    @app.get("/handoffs")
+    def list_handoffs(
+        svc: Svc,
+        transfer_id: Annotated[str | None, Query()] = None,
+        delivery_id: Annotated[str | None, Query()] = None,
+        location_id: Annotated[str | None, Query()] = None,
+    ) -> list[dict]:
+        return svc.custody.list_handoffs(
+            transfer_id=transfer_id,
+            delivery_id=delivery_id,
+            location_id=location_id,
+        )
 
     return app
 
